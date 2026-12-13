@@ -1,0 +1,62 @@
+name: WS2016 Compatibility Build - Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout build instructions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Inspect runner resources and toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption, BuildNumber, TotalVisibleMemorySize, FreePhysicalMemory | Format-List
+          Get-CimInstance Win32_Processor | Select-Object Name, NumberOfLogicalProcessors | Format-List
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Root, @{N='FreeGiB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
+          git --version
+          if ($LASTEXITCODE -ne 0) { throw 'Git unavailable' }
+          rustup toolchain list
+          if ($LASTEXITCODE -ne 0) { throw 'Rustup unavailable' }
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path -LiteralPath $vswhere)) { throw 'vswhere unavailable' }
+          & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0) { throw 'vswhere failed' }
+          Get-ChildItem -LiteralPath "${env:ProgramFiles(x86)}\Windows Kits\10\Lib" -Directory | Select-Object Name
+
+      - name: Verify patch fingerprint
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+          $hash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
+          Write-Host $hash
+          if ($hash -ne 'AD7A38B06BF4BEA48C2862DE3EB138DC5645FE6C60ECD7B0DE568EA6F13DA79C') { throw 'PATCH HASH MISMATCH' }
+          Write-Host 'PATCH INTEGRITY: PASS'
+
+      - name: Retrieve exact upstream source and check patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:RUNNER_TEMP 'codex-upstream'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+          git -c core.longpaths=true -c core.autocrlf=false clone --depth 1 --branch rust-v0.131.0 --single-branch --no-checkout https://github.com/openai/codex.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'CLONE FAILED' }
+          $commit = git -C $source rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne '05eb8678451435cbc8d79c6d8254276289f2bdf1') { throw 'SOURCE REVISION MISMATCH' }
+          git -c core.longpaths=true -c core.autocrlf=false -C $source checkout --detach HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'CHECKOUT FAILED' }
+          git -C $source apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'PATCH DRY RUN FAILED' }
+          Write-Host 'SOURCE REVISION: PASS'
+          Write-Host 'PATCH DRY RUN: PASS'
+          Write-Host '=== CLOUD PREFLIGHT COMPLETED ==='
