@@ -1,4 +1,4 @@
-name: .github/workflows/ws2016-preflight.ymlWS2016 Compatibility Build - Preflight
+name: ws2016-preflight.ymlWS2016 Compatibility Build - Preflight
 
 on:
   workflow_dispatch:
