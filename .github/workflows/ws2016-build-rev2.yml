@@ -1,0 +1,150 @@
+name: WS2016 Compatibility Build - Rev2
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout build instructions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Verify patch fingerprint and runner resources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+          $hash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
+          Write-Host $hash
+          if ($hash -ne 'AD7A38B06BF4BEA48C2862DE3EB138DC5645FE6C60ECD7B0DE568EA6F13DA79C') { throw 'PATCH HASH MISMATCH' }
+          Write-Host 'PATCH INTEGRITY: PASS'
+          Get-PSDrive -PSProvider FileSystem | Select-Object Name, Root, @{N='FreeGiB';E={[math]::Round($_.Free/1GB,2)}} | Format-Table -AutoSize
+          $drive = Get-PSDrive -Name D -ErrorAction SilentlyContinue
+          if (-not $drive -or $drive.Free -lt 50GB) { throw 'INSUFFICIENT D DRIVE SPACE FOR EXPERIMENTAL BUILD' }
+          $root = "D:\codex-ws2016-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          if (Test-Path -LiteralPath $root) { throw 'BUILD DIRECTORY ALREADY EXISTS' }
+          New-Item -ItemType Directory -Path $root | Out-Null
+          "CODEX_SOURCE=$root\src" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$root\target" >> $env:GITHUB_ENV
+          "CARGO_HOME=$root\cargo-home" >> $env:GITHUB_ENV
+
+      - name: Retrieve exact upstream revision and apply patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = $env:CODEX_SOURCE
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+          git -c core.longpaths=true -c core.autocrlf=false clone --depth 1 --branch rust-v0.131.0 --single-branch --no-checkout https://github.com/openai/codex.git $source
+          if ($LASTEXITCODE -ne 0) { throw 'CLONE FAILED' }
+          $commit = git -C $source rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $commit -ne '05eb8678451435cbc8d79c6d8254276289f2bdf1') { throw 'SOURCE REVISION MISMATCH' }
+          git -c core.longpaths=true -c core.autocrlf=false -C $source checkout --detach HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'CHECKOUT FAILED' }
+          git -C $source apply --check $patch
+          if ($LASTEXITCODE -ne 0) { throw 'PATCH DRY RUN FAILED' }
+          git -C $source apply $patch
+          if ($LASTEXITCODE -ne 0) { throw 'PATCH APPLICATION FAILED' }
+          $expected = @('codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs', 'codex-rs/windows-sandbox-rs/src/conpty/mod.rs', 'codex-rs/windows-sandbox-rs/src/lib.rs', 'codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs')
+          $actual = @(git -C $source diff --name-only HEAD)
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object $expected $actual)) { throw 'UNEXPECTED MODIFIED FILES' }
+          git -C $source diff --check HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'DIFF CHECK FAILED' }
+          git -C $source diff --stat HEAD
+          Write-Host 'SOURCE REVISION AND PATCH APPLICATION: PASS'
+
+      - name: Prepare pinned Rust toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install 1.93.0-x86_64-pc-windows-msvc --profile minimal --component clippy,rustfmt,rust-src --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'RUST TOOLCHAIN INSTALL FAILED' }
+          rustup run 1.93.0-x86_64-pc-windows-msvc rustc --version --verbose
+          if ($LASTEXITCODE -ne 0) { throw 'RUSTC VERSION FAILED' }
+          rustup run 1.93.0-x86_64-pc-windows-msvc cargo --version
+          if ($LASTEXITCODE -ne 0) { throw 'CARGO VERSION FAILED' }
+
+      - name: Align internal workspace versions in Cargo.lock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Join-Path $env:CODEX_SOURCE 'codex-rs\Cargo.lock'
+          $before = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+          Write-Host "Upstream lock SHA256: $before"
+          if ($before -ne '52DE4E7D925E9B131032EB2C6D833B51C0B33C31021D0E899603D23A2805C7A8') { throw 'UPSTREAM LOCKFILE HASH MISMATCH' }
+          $text = [System.IO.File]::ReadAllText($lock)
+          $needle = 'version = "0.0.0"'
+          $count = [regex]::Matches($text, [regex]::Escape($needle)).Count
+          if ($count -ne 118) { throw "UNEXPECTED WORKSPACE VERSION COUNT: $count" }
+          # Audited upstream hash ensures these 118 entries are exclusively local workspace packages.
+          $updated = $text.Replace($needle, 'version = "0.131.0"')
+          [System.IO.File]::WriteAllText($lock, $updated, [System.Text.UTF8Encoding]::new($false))
+          $after = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+          Write-Host "Aligned lock SHA256: $after"
+          if ($after -ne '44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C') { throw 'ALIGNED LOCKFILE HASH MISMATCH' }
+          git -C $env:CODEX_SOURCE diff --stat -- codex-rs/Cargo.lock
+          if ($LASTEXITCODE -ne 0) { throw 'LOCKFILE DIFF FAILED' }
+          Write-Host 'WORKSPACE LOCKFILE ALIGNMENT: PASS (118 local versions; external dependencies unchanged)'
+
+      - name: Compile Windows binaries (experimental)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath (Join-Path $env:CODEX_SOURCE 'codex-rs')
+          rustup run 1.93.0-x86_64-pc-windows-msvc cargo build --locked --release --target x86_64-pc-windows-msvc -p codex-cli -p codex-windows-sandbox --bin codex --bin codex-command-runner --bin codex-windows-sandbox-setup --timings
+          if ($LASTEXITCODE -ne 0) { throw 'CUSTOM COMPILATION FAILED' }
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash -ne '44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C') { throw 'LOCKFILE CHANGED DURING BUILD' }
+          Write-Host 'CUSTOM COMPILATION: PASS'
+
+      - name: Stage binaries and SHA256 manifest (no execution)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'experimental-output'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $release = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\release'
+          $names = @('codex.exe', 'codex-command-runner.exe', 'codex-windows-sandbox-setup.exe')
+          $manifest = foreach ($name in $names) {
+            $file = Join-Path $release $name
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "MISSING BINARY: $name" }
+            Copy-Item -LiteralPath $file -Destination $out
+            $hash = (Get-FileHash -LiteralPath (Join-Path $out $name) -Algorithm SHA256).Hash
+            "$hash  $name"
+          }
+          $manifest | Set-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt') -Encoding ascii
+          Get-Content -LiteralPath (Join-Path $out 'SHA256SUMS.txt')
+          Copy-Item -LiteralPath (Join-Path $env:CODEX_SOURCE 'LICENSE') -Destination $out
+          Copy-Item -LiteralPath (Join-Path $env:CODEX_SOURCE 'NOTICE') -Destination $out
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch') -Destination $out
+          Copy-Item -LiteralPath (Join-Path $env:CODEX_SOURCE 'codex-rs\Cargo.lock') -Destination $out
+          @(
+            'EXPERIMENTAL UNSIGNED BUILD - NOT APPROVED FOR PRODUCTION',
+            'Upstream commit: 05eb8678451435cbc8d79c6d8254276289f2bdf1',
+            'Patch SHA256: AD7A38B06BF4BEA48C2862DE3EB138DC5645FE6C60ECD7B0DE568EA6F13DA79C',
+            'Rust: 1.93.0-x86_64-pc-windows-msvc',
+            'Profile: release; LTO off; jobs 2; locked dependencies',
+            'Upstream Cargo.lock SHA256: 52DE4E7D925E9B131032EB2C6D833B51C0B33C31021D0E899603D23A2805C7A8',
+            'Aligned Cargo.lock SHA256: 44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C',
+            'Lockfile alignment: 118 internal workspace versions only; external dependencies unchanged',
+            "Workflow commit: $env:GITHUB_SHA",
+            "Run: $env:GITHUB_RUN_ID / $env:GITHUB_RUN_ATTEMPT",
+            'No binary execution, sandbox setup or authentication performed.'
+          ) | Set-Content -LiteralPath (Join-Path $out 'BUILD-INFO.txt') -Encoding ascii
+          Get-ChildItem -LiteralPath $out | Select-Object Name, Length | Format-Table -AutoSize
+          Write-Host 'ARTIFACT STAGING: PASS'
+
+      - name: Upload experimental binaries
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: codex-0131-ws2016-experimental-rev2
+          path: experimental-output/
+          if-no-files-found: error
+          retention-days: 7
