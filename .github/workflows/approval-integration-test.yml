@@ -1,0 +1,300 @@
+name: GPI Jarvis - Interactive Approval Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  approval-test:
+    runs-on: windows-2022
+    timeout-minutes: 180
+
+    env:
+      CARGO_PROFILE_RELEASE_LTO: 'off'
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout build instructions
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+
+      - name: Verify patch fingerprint and runner resources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+          $hash = (Get-FileHash -LiteralPath $patch -Algorithm SHA256).Hash
+
+          Write-Host $hash
+
+          if ($hash -ne 'AD7A38B06BF4BEA48C2862DE3EB138DC5645FE6C60ECD7B0DE568EA6F13DA79C') {
+              throw 'PATCH HASH MISMATCH'
+          }
+
+          Write-Host 'PATCH INTEGRITY: PASS'
+
+          Get-PSDrive -PSProvider FileSystem |
+              Select-Object Name, Root, @{N='FreeGiB';E={[math]::Round($_.Free/1GB,2)}} |
+              Format-Table -AutoSize
+
+          $drive = Get-PSDrive -Name D -ErrorAction SilentlyContinue
+
+          if (-not $drive -or $drive.Free -lt 50GB) {
+              throw 'INSUFFICIENT D DRIVE SPACE'
+          }
+
+          $root = "D:\codex-approval-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+
+          if (Test-Path -LiteralPath $root) {
+              throw 'BUILD DIRECTORY ALREADY EXISTS'
+          }
+
+          New-Item -ItemType Directory -Path $root | Out-Null
+
+          "CODEX_SOURCE=$root\src" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$root\target" >> $env:GITHUB_ENV
+          "CARGO_HOME=$root\cargo-home" >> $env:GITHUB_ENV
+
+      - name: Retrieve exact upstream revision and apply patch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = $env:CODEX_SOURCE
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'GPI_Codex_0131_WS2016_Draft01.patch'
+
+          git -c core.longpaths=true -c core.autocrlf=false clone --depth 1 --branch rust-v0.131.0 --single-branch --no-checkout https://github.com/openai/codex.git $source
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'CLONE FAILED'
+          }
+
+          $commit = git -C $source rev-parse HEAD
+
+          if ($LASTEXITCODE -ne 0 -or $commit -ne '05eb8678451435cbc8d79c6d8254276289f2bdf1') {
+              throw 'SOURCE REVISION MISMATCH'
+          }
+
+          git -c core.longpaths=true -c core.autocrlf=false -C $source checkout --detach HEAD
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'CHECKOUT FAILED'
+          }
+
+          git -C $source apply --check $patch
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'PATCH DRY RUN FAILED'
+          }
+
+          git -C $source apply $patch
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'PATCH APPLICATION FAILED'
+          }
+
+          $expected = @(
+              'codex-rs/windows-sandbox-rs/src/bin/command_runner/win.rs',
+              'codex-rs/windows-sandbox-rs/src/conpty/mod.rs',
+              'codex-rs/windows-sandbox-rs/src/lib.rs',
+              'codex-rs/windows-sandbox-rs/src/unified_exec/backends/legacy.rs'
+          )
+
+          $actual = @(git -C $source diff --name-only HEAD)
+
+          if ($LASTEXITCODE -ne 0 -or (Compare-Object $expected $actual)) {
+              throw 'UNEXPECTED MODIFIED FILES'
+          }
+
+          git -C $source diff --check HEAD
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'DIFF CHECK FAILED'
+          }
+
+          git -C $source diff --stat HEAD
+
+          Write-Host 'SOURCE REVISION AND PATCH APPLICATION: PASS'
+
+      - name: Prepare pinned Rust toolchain
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          rustup toolchain install 1.93.0-x86_64-pc-windows-msvc --profile minimal --component clippy,rustfmt,rust-src --target x86_64-pc-windows-msvc
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'RUST TOOLCHAIN INSTALL FAILED'
+          }
+
+          rustup run 1.93.0-x86_64-pc-windows-msvc rustc --version --verbose
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'RUSTC VERSION FAILED'
+          }
+
+          rustup run 1.93.0-x86_64-pc-windows-msvc cargo --version
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'CARGO VERSION FAILED'
+          }
+
+      - name: Align internal workspace versions in Cargo.lock
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lock = Join-Path $env:CODEX_SOURCE 'codex-rs\Cargo.lock'
+
+          $before = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+
+          Write-Host "Upstream lock SHA256: $before"
+
+          if ($before -ne '52DE4E7D925E9B131032EB2C6D833B51C0B33C31021D0E899603D23A2805C7A8') {
+              throw 'UPSTREAM LOCKFILE HASH MISMATCH'
+          }
+
+          $text = [System.IO.File]::ReadAllText($lock)
+          $needle = 'version = "0.0.0"'
+          $count = [regex]::Matches($text, [regex]::Escape($needle)).Count
+
+          if ($count -ne 118) {
+              throw "UNEXPECTED WORKSPACE VERSION COUNT: $count"
+          }
+
+          $updated = $text.Replace($needle, 'version = "0.131.0"')
+
+          [System.IO.File]::WriteAllText(
+              $lock,
+              $updated,
+              [System.Text.UTF8Encoding]::new($false)
+          )
+
+          $after = (Get-FileHash -LiteralPath $lock -Algorithm SHA256).Hash
+
+          Write-Host "Aligned lock SHA256: $after"
+
+          if ($after -ne '44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C') {
+              throw 'ALIGNED LOCKFILE HASH MISMATCH'
+          }
+
+          Write-Host 'WORKSPACE LOCKFILE ALIGNMENT: PASS'
+
+      - name: Compile Windows binaries (experimental)
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          Set-Location -LiteralPath (Join-Path $env:CODEX_SOURCE 'codex-rs')
+
+          rustup run 1.93.0-x86_64-pc-windows-msvc cargo build --locked --release --target x86_64-pc-windows-msvc -p codex-cli -p codex-windows-sandbox --bin codex --bin codex-command-runner --bin codex-windows-sandbox-setup --timings
+
+          if ($LASTEXITCODE -ne 0) {
+              throw 'CUSTOM COMPILATION FAILED'
+          }
+
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash -ne '44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C') {
+              throw 'LOCKFILE CHANGED DURING BUILD'
+          }
+
+          Write-Host 'CUSTOM COMPILATION: PASS'
+
+      - name: Prepare interactive approval test
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'approval-test-output'
+
+          New-Item -ItemType Directory -Path $out -Force | Out-Null
+
+          @(
+              'GPI JARVIS - PART 8D.7C.2',
+              'INTERACTIVE APPROVAL INTEGRATION TEST',
+              'Runner: Windows Server 2022',
+              'Upstream commit: 05eb8678451435cbc8d79c6d8254276289f2bdf1',
+              'Rust: 1.93.0-x86_64-pc-windows-msvc',
+              'Test provider: Mock',
+              'Production authorization: NONE',
+              "Workflow commit: $env:GITHUB_SHA",
+              "Run: $env:GITHUB_RUN_ID / $env:GITHUB_RUN_ATTEMPT"
+          ) | Set-Content -LiteralPath (Join-Path $out 'TEST-INFO.txt') -Encoding ascii
+
+          foreach ($key in @(
+              'OPENAI_API_KEY',
+              'CODEX_API_KEY',
+              'CODEX_ACCESS_TOKEN'
+          )) {
+              Remove-Item "Env:$key" -ErrorAction SilentlyContinue
+          }
+
+          Write-Host 'TEST PREPARATION: PASS'
+
+      - name: Part 8D.7C.2 - Interactive Approval Integration Test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          Set-Location -LiteralPath (Join-Path $env:CODEX_SOURCE 'codex-rs')
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'approval-test-output'
+          $log = Join-Path $out 'APPROVAL-INTEGRATION-TEST.log'
+
+          Write-Host '===== INTERACTIVE APPROVAL TEST ====='
+
+          rustup run 1.93.0-x86_64-pc-windows-msvc cargo test --locked --release --target x86_64-pc-windows-msvc -p codex-app-server --test all turn_start_exec_approval -- --nocapture --test-threads=1 2>&1 |
+              Tee-Object -FilePath $log
+
+          $exitCode = $LASTEXITCODE
+
+          Write-Host "CARGO_TEST_EXIT=$exitCode"
+
+          if ($exitCode -ne 0) {
+              throw 'INTERACTIVE APPROVAL TEST FAILED'
+          }
+
+          $result = Get-Content -LiteralPath $log -Raw
+
+          if ($result -match '(?i)Skipping test because') {
+              throw 'TEST SKIPPED - VALIDATION INCOMPLETE'
+          }
+
+          if ($result -notmatch 'turn_start_exec_approval_toggle_v2') {
+              throw 'ACCEPT TEST NOT FOUND'
+          }
+
+          if ($result -notmatch 'turn_start_exec_approval_decline_v2') {
+              throw 'DECLINE TEST NOT FOUND'
+          }
+
+          if ($result -notmatch 'test result: ok\.\s+2 passed;\s+0 failed;\s+0 ignored') {
+              throw 'EXPECTED TWO SUCCESSFUL TESTS'
+          }
+
+          if ((Get-FileHash -LiteralPath 'Cargo.lock' -Algorithm SHA256).Hash -ne '44FF05ABC6B61D23EC487C4D1D4051CDA33F27221F94788AFF6AC1652D0D0E6C') {
+              throw 'LOCKFILE CHANGED DURING TEST'
+          }
+
+          @(
+              'APPROVAL TOGGLE TEST: PASS',
+              'APPROVAL DECLINE TEST: PASS',
+              'TESTS PASSED: 2/2',
+              'CARGO TEST EXIT: PASS',
+              'LOCKFILE INTEGRITY: PASS',
+              'INTERACTIVE APPROVAL VALIDATION: PASS',
+              'PRODUCTION AUTHORIZATION: NONE'
+          ) | Set-Content -LiteralPath (Join-Path $out 'TEST-RESULT.txt') -Encoding ascii
+
+          Get-Content -LiteralPath (Join-Path $out 'TEST-RESULT.txt')
+
+          Write-Host '===== PART 8D.7C.2 COMPLETED ====='
+
+      - name: Upload approval integration test report
+        if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: gpi-jarvis-approval-integration-test
+          path: approval-test-output/
+          if-no-files-found: warn
+          retention-days: 7
