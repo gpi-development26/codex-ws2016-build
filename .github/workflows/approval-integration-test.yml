@@ -232,6 +232,8 @@ jobs:
           Write-Host 'TEST PREPARATION: PASS'
 
       - name: Part 8D.7C.2 - Interactive Approval Integration Test
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: 'true'
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
